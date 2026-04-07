@@ -19,66 +19,89 @@ MAX_DOCKER_WAIT = 60      # seconds to wait for Docker Desktop
 MAX_QDRANT_WAIT = 30      # seconds to wait for Qdrant readiness
 POLL_INTERVAL = 2          # seconds between checks
 
+DOCKER_PIPE = r"\\.\pipe\docker_engine"
+
 
 def log(msg: str) -> None:
     print(f"[memory-launcher] {msg}", file=sys.stderr)
 
 
-def is_docker_running() -> bool:
+def is_docker_desktop_process_running() -> bool:
+    """Check if Docker Desktop is already running as a process (fast, no CLI)."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Docker Desktop.exe", "/NH"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return "Docker Desktop.exe" in result.stdout
+    except Exception:
+        return False
+
+
+def is_docker_engine_responsive() -> bool:
+    """Check if the Docker engine is accepting commands."""
     try:
         result = subprocess.run(
             ["docker", "info"],
-            capture_output=True, timeout=10,
+            capture_output=True, timeout=15,
         )
         return result.returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
 
 
+def is_docker_pipe_available() -> bool:
+    """Quick check: does the Docker named pipe exist (Windows)?"""
+    return os.path.exists(DOCKER_PIPE)
+
+
 def start_docker() -> bool:
-    """Try to launch Docker Desktop on Windows."""
+    """Launch Docker Desktop on Windows without showing the GUI window."""
+    if is_docker_desktop_process_running():
+        log("Docker Desktop process already running, not re-launching")
+        return True
+
     docker_paths = [
         os.path.expandvars(r"%ProgramFiles%\Docker\Docker\Docker Desktop.exe"),
         os.path.expandvars(r"%LOCALAPPDATA%\Docker\Docker Desktop.exe"),
     ]
     for path in docker_paths:
         if os.path.exists(path):
-            log(f"Starting Docker Desktop from {path}")
+            log(f"Starting Docker Desktop from {path} (minimized)")
+            si = subprocess.STARTUPINFO()
+            si.dwFlags = subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
             subprocess.Popen(
                 [path],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                startupinfo=si,
                 creationflags=subprocess.DETACHED_PROCESS,
             )
             return True
-    # Fallback: try via start command
-    try:
-        subprocess.Popen(
-            ["cmd", "/c", "start", "", "Docker Desktop"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.DETACHED_PROCESS,
-        )
-        return True
-    except Exception:
-        return False
+    return False
 
 
 def wait_for_docker() -> bool:
-    if is_docker_running():
+    # Fast path: pipe exists and engine responds
+    if is_docker_engine_responsive():
         log("Docker is running")
         return True
 
-    log("Docker not running, attempting to start...")
-    if not start_docker():
-        log("ERROR: Could not find or start Docker Desktop")
-        return False
+    # If Docker Desktop process is running but engine is slow, just wait
+    if is_docker_desktop_process_running() or is_docker_pipe_available():
+        log("Docker Desktop running but engine slow, waiting...")
+    else:
+        log("Docker not running, attempting to start...")
+        if not start_docker():
+            log("ERROR: Could not find or start Docker Desktop")
+            return False
 
     elapsed = 0
     while elapsed < MAX_DOCKER_WAIT:
         time.sleep(POLL_INTERVAL)
         elapsed += POLL_INTERVAL
-        if is_docker_running():
+        if is_docker_engine_responsive():
             log(f"Docker ready after {elapsed}s")
             return True
         if elapsed % 10 == 0:
