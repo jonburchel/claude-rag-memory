@@ -27,10 +27,12 @@ from memory_store import (
     store_memory,
     unpin_memory,
 )
+from knowledge_graph import KnowledgeGraph
 
 # Initialize
 config = load_config()
 mcp = FastMCP("memory_mcp")
+kg = KnowledgeGraph(config.kg_database_path)
 
 
 # ── Pydantic Input Models ──────────────────────────────────────────
@@ -620,6 +622,202 @@ async def tool_memory_consolidate(
     result["status"] = "consolidated" if not dry_run else "dry_run"
 
     return json.dumps(result, indent=2)
+
+
+# ── Knowledge Graph Tools ──────────────────────────────────────────
+#
+# Temporal entity-relationship graph (SQLite, instant, no network cost).
+# Complements vector search for structured facts and relationships.
+
+
+@mcp.tool(
+    name="memory_kg_add",
+    annotations={
+        "title": "Add Knowledge Graph Fact",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def tool_kg_add(
+    subject: str,
+    predicate: str,
+    object: str,
+    valid_from: Optional[str] = None,
+    source: str = "chat",
+) -> str:
+    """Add a fact or relationship to the knowledge graph.
+
+    Stores structured entity-relationship triples with time validity.
+    Idempotent: adding an identical active fact is a no-op.
+
+    Use for facts that vector search handles poorly: names, roles,
+    dates, relationships, project assignments, preferences that change.
+
+    Args:
+        subject (str): The entity (e.g., "Jon", "ProjectX", "Claude")
+        predicate (str): The relationship type (e.g., "works_at", "uses", "prefers", "assigned_to")
+        object (str): The target value (e.g., "Microsoft", "Python", "dark mode")
+        valid_from (str): When this became true (ISO format). Defaults to now.
+        source (str): Origin of the fact ("chat", "import", "inferred")
+
+    Returns:
+        str: JSON with the triple details and its ID.
+    """
+    result = kg.add(
+        subject=subject.strip(),
+        predicate=predicate.strip(),
+        obj=object.strip(),
+        valid_from=valid_from,
+        source=source,
+    )
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(
+    name="memory_kg_query",
+    annotations={
+        "title": "Query Knowledge Graph",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def tool_kg_query(
+    entity: str,
+    as_of: Optional[str] = None,
+    include_expired: bool = False,
+    predicate: Optional[str] = None,
+) -> str:
+    """Query all facts about an entity from the knowledge graph.
+
+    Returns structured relationships involving this entity (as subject
+    or object). Supports point-in-time queries ("what was true in January?").
+
+    Much faster than vector search for structured lookups like:
+    "Who works at X?", "What tools does Jon use?", "When did Y start?"
+
+    Args:
+        entity (str): The entity name to look up.
+        as_of (str): Point-in-time query (ISO format). None = current facts only.
+        include_expired (bool): If true, also return facts that are no longer valid.
+        predicate (str): Optional filter to a specific relationship type.
+
+    Returns:
+        str: JSON with matching facts.
+    """
+    facts = kg.query(
+        entity=entity.strip(),
+        as_of=as_of,
+        include_expired=include_expired,
+        predicate=predicate,
+    )
+    return json.dumps({
+        "entity": entity,
+        "as_of": as_of or "current",
+        "fact_count": len(facts),
+        "facts": facts,
+    }, indent=2)
+
+
+@mcp.tool(
+    name="memory_kg_invalidate",
+    annotations={
+        "title": "Invalidate Knowledge Graph Fact",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def tool_kg_invalidate(
+    subject: str,
+    predicate: str,
+    object: str,
+    ended: Optional[str] = None,
+) -> str:
+    """Mark a fact as no longer valid (soft-expire).
+
+    Does NOT delete the fact. Sets an end date so:
+    - Current queries exclude it
+    - Historical/timeline queries still find it
+    - You preserve the full history of what changed and when
+
+    Use when facts change: role changes, project reassignments,
+    tool switches, preference updates.
+
+    Args:
+        subject (str): The entity.
+        predicate (str): The relationship type.
+        object (str): The old value being invalidated.
+        ended (str): When it stopped being true (ISO format). Defaults to now.
+
+    Returns:
+        str: JSON with status and count of affected triples.
+    """
+    result = kg.invalidate(
+        subject=subject.strip(),
+        predicate=predicate.strip(),
+        obj=object.strip(),
+        ended=ended,
+    )
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(
+    name="memory_kg_timeline",
+    annotations={
+        "title": "Entity Timeline",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def tool_kg_timeline(entity: str) -> str:
+    """Get the chronological story of an entity.
+
+    Returns ALL facts (current and expired) involving this entity,
+    sorted by time. Shows how things evolved: role changes, project
+    history, relationship developments.
+
+    Args:
+        entity (str): The entity name.
+
+    Returns:
+        str: JSON with chronologically sorted facts.
+    """
+    events = kg.timeline(entity.strip())
+    return json.dumps({
+        "entity": entity,
+        "event_count": len(events),
+        "timeline": events,
+    }, indent=2)
+
+
+@mcp.tool(
+    name="memory_kg_stats",
+    annotations={
+        "title": "Knowledge Graph Statistics",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def tool_kg_stats() -> str:
+    """Get overview statistics of the knowledge graph.
+
+    Shows total facts, active vs expired, unique entities, relationship
+    types, and top entities by fact count.
+
+    Returns:
+        str: JSON with graph statistics.
+    """
+    stats = kg.stats()
+    return json.dumps(stats, indent=2)
 
 
 # ── Server Entry Point ─────────────────────────────────────────────

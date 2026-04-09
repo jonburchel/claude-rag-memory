@@ -1,16 +1,31 @@
 # Memory RAG MCP Server
 
-A personal long-term memory system for Claude, powered by semantic search (RAG) with Qdrant and OpenAI embeddings.
+A personal long-term memory system for Claude, powered by semantic search (RAG) with Qdrant and OpenAI embeddings, plus a temporal knowledge graph for structured facts.
 
 ## What It Does
 
-Gives Claude a rich, persistent memory that works across conversations and interfaces (chat UI, CLI). Memories are stored as semantic vectors and retrieved using a composite scoring algorithm that combines:
+Gives Claude a rich, persistent memory that works across conversations and interfaces (chat UI, CLI). Two complementary systems:
+
+### Vector Memory (Qdrant)
+Stores memories as semantic vectors, retrieved using a composite scoring algorithm:
 
 - **Semantic similarity** (cosine distance via Qdrant)
 - **Recency decay** (exponential, 30-day half-life)
 - **Importance weighting** (user-defined, 1-10)
 - **Access frequency** (logarithmic scaling)
 - **Pin override** (pinned memories always surface if remotely relevant)
+
+### Knowledge Graph (SQLite)
+Stores structured entity-relationship facts with temporal validity. Instant local lookups for things vector search handles poorly: names, roles, dates, relationships, project assignments. Supports point-in-time queries ("what was true in January?") and entity timelines.
+
+## Performance
+
+The server uses several optimizations for fast response times:
+
+- **Singleton Qdrant client** with connection pooling (eliminates per-call connection overhead)
+- **Collection existence cache** (verified once per server lifetime, not per call)
+- **Persistent HTTP client** for OpenAI embeddings (reuses TCP connections)
+- **LRU embedding cache** (256 entries, ~3MB; repeated search queries hit cache instead of OpenAI API)
 
 ## Quick Start
 
@@ -78,6 +93,7 @@ python import_chatgpt.py /path/to/conversations.json
 
 Once connected, Claude has access to these tools:
 
+### Vector Memory
 | Tool | Description |
 |------|-------------|
 | `memory_store` | Store a new memory with category, importance, tags, references |
@@ -89,6 +105,15 @@ Once connected, Claude has access to these tools:
 | `memory_forget` | Permanently delete a memory |
 | `memory_stats` | Collection statistics |
 | `memory_consolidate` | Find and merge duplicate memories |
+
+### Knowledge Graph
+| Tool | Description |
+|------|-------------|
+| `memory_kg_add` | Add a structured fact (subject-predicate-object triple) |
+| `memory_kg_query` | Query all facts about an entity, with optional time filtering |
+| `memory_kg_invalidate` | Mark a fact as no longer valid (soft-expire, preserves history) |
+| `memory_kg_timeline` | Get chronological story of an entity |
+| `memory_kg_stats` | Graph overview: entities, predicates, top entities |
 
 ## Memory Schema
 

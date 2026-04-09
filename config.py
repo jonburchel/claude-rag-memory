@@ -48,6 +48,14 @@ class Config:
     consolidation_similarity_threshold: float = 0.85
     consolidation_min_cluster_size: int = 3
 
+    # Knowledge Graph (SQLite, local, no network cost)
+    kg_database_path: str = field(
+        default_factory=lambda: os.getenv(
+            "KG_DATABASE_PATH",
+            os.path.join(os.path.dirname(__file__), "knowledge_graph.db"),
+        )
+    )
+
 
 def load_config() -> Config:
     """Load configuration from environment variables."""

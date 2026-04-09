@@ -18,9 +18,18 @@ from config import Config
 from embeddings import get_embedding, get_embeddings_batch
 from ranking import compute_composite_score
 
+# Singleton client and collection verification flag.
+# Eliminates redundant connection setup and collection-exists checks
+# on every MCP tool call (was 2 network round-trips per call, now 0).
+_client_singleton: AsyncQdrantClient | None = None
+_collection_verified: bool = False
+
 
 async def get_client(config: Config) -> AsyncQdrantClient:
-    """Create and return an async Qdrant client.
+    """Return a cached singleton Qdrant client.
+
+    The client is created once and reused for the lifetime of the server
+    process. AsyncQdrantClient is designed for concurrent async use.
 
     Args:
         config: Server configuration.
@@ -28,22 +37,31 @@ async def get_client(config: Config) -> AsyncQdrantClient:
     Returns:
         AsyncQdrantClient instance.
     """
-    return AsyncQdrantClient(
-        host=config.qdrant_host,
-        port=config.qdrant_port,
-        api_key=config.qdrant_api_key,
-    )
+    global _client_singleton
+    if _client_singleton is None:
+        _client_singleton = AsyncQdrantClient(
+            host=config.qdrant_host,
+            port=config.qdrant_port,
+            api_key=config.qdrant_api_key,
+        )
+    return _client_singleton
 
 
 async def ensure_collection(
     client: AsyncQdrantClient, config: Config
 ) -> None:
-    """Ensure the memories collection exists, creating it if needed.
+    """Ensure the memories collection exists (checked once per server lifetime).
+
+    After the first successful check, subsequent calls are no-ops.
 
     Args:
         client: Qdrant client.
         config: Server configuration.
     """
+    global _collection_verified
+    if _collection_verified:
+        return
+
     collections = await client.get_collections()
     collection_names = [c.name for c in collections.collections]
 
@@ -55,6 +73,8 @@ async def ensure_collection(
                 distance=Distance.COSINE,
             ),
         )
+
+    _collection_verified = True
 
 
 async def store_memory(
