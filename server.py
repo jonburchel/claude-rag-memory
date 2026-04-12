@@ -1,240 +1,158 @@
-"""Memory RAG MCP Server.
+"""Memory MCP Server v2.
 
 A personal memory system for Claude that stores, retrieves, and manages
-rich contextual memories using semantic search (RAG) with Qdrant and
-OpenAI embeddings.
+rich contextual memories using local semantic search (RAG) with LanceDB
+and sentence-transformers embeddings. Includes a temporal knowledge graph
+and conversation ingestion from Copilot CLI.
+
+No external API keys or Docker containers required.
 """
 
 import json
+import logging
 import sys
-from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from config import load_config
+from embeddings import get_embedding, get_embeddings_batch, get_model_info
+from knowledge_graph import KnowledgeGraph
 from memory_store import (
     archive_memory,
-    ensure_collection,
-    find_similar_clusters,
+    ensure_tables,
     forget_memory,
-    get_client,
+    get_conversation_stats,
     get_memory_stats,
-    get_smart_context,
+    get_session_turns,
     list_recent_memories,
     pin_memory,
+    search_conversations,
     search_memories,
     store_memory,
     unpin_memory,
+    update_access,
 )
-from knowledge_graph import KnowledgeGraph
+from ranking import rank_results
 
+# ---------------------------------------------------------------------------
+# Logging setup
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    stream=sys.stderr,
+)
+logger = logging.getLogger("memory_mcp")
+
+# ---------------------------------------------------------------------------
 # Initialize
+# ---------------------------------------------------------------------------
+
 config = load_config()
 mcp = FastMCP("memory_mcp")
-kg = KnowledgeGraph(config.kg_database_path)
+kg = KnowledgeGraph(str(config.kg_database_path))
+
+# Preload the embedding model in a background thread so the MCP server can
+# start accepting connections immediately.  The model is thread-safe (uses a
+# lock internally), so tool calls will block briefly only if they arrive
+# before the ~25s load finishes.
+import threading
+from embeddings import _get_model
+
+def _preload_model():
+    logger.info("Preloading embedding model (background)...")
+    _get_model(config)
+    logger.info("Embedding model ready")
+
+threading.Thread(target=_preload_model, daemon=True).start()
 
 
-# ── Pydantic Input Models ──────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Pydantic Input Models
+# ---------------------------------------------------------------------------
 
 
-class StoreMemoryInput(BaseModel):
-    """Input for storing a new memory."""
-
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-
-    content: str = Field(
-        ...,
-        description=(
-            "The memory content to store. Should be a clear, self-contained "
-            "statement (e.g., 'User works at Microsoft as a level 64 technical "
-            "writer' or 'User prefers Python over JavaScript')."
-        ),
-        min_length=3,
-        max_length=5000,
-    )
-    category: str = Field(
-        default="general",
-        description=(
-            "Memory category. One of: personal, work, preference, fact, "
-            "project, relationship, general."
-        ),
-    )
-    importance: int = Field(
-        default=5,
-        description="Importance level from 1 (trivial) to 10 (critical).",
-        ge=1,
-        le=10,
-    )
-    tags: list[str] = Field(
-        default_factory=list,
-        description="Optional tags for categorization (e.g., ['microsoft', 'career']).",
-        max_length=20,
-    )
-    source: str = Field(
-        default="chat",
-        description="Source of this memory: chat, cli, or import.",
-    )
-    pinned: bool = Field(
-        default=False,
-        description="If true, this memory will always surface when remotely relevant.",
-    )
-    references: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Optional references to external resources (file paths, URLs, "
-            "diagram locations, etc.) associated with this memory."
-        ),
-        max_length=10,
-    )
-
-    @field_validator("category")
-    @classmethod
-    def validate_category(cls, v: str) -> str:
-        valid = {
-            "personal", "work", "preference", "fact",
-            "project", "relationship", "general", "observation",
-            "directive", "self",
-        }
-        if v.lower() not in valid:
-            raise ValueError(
-                f"Category must be one of: {', '.join(sorted(valid))}"
-            )
-        return v.lower()
-
-    @field_validator("source")
-    @classmethod
-    def validate_source(cls, v: str) -> str:
-        valid = {"chat", "cli", "import"}
-        if v.lower() not in valid:
-            raise ValueError(f"Source must be one of: {', '.join(sorted(valid))}")
-        return v.lower()
+class StoreInput(BaseModel):
+    content: str = Field(..., description="The memory text to store")
+    category: str = Field(default="general", description="Category classification")
+    importance: int = Field(default=5, ge=1, le=10, description="1-10 importance level")
+    tags: list[str] = Field(default_factory=list, description="Optional tags")
+    source: str = Field(default="chat", description="Where this memory came from")
+    pinned: bool = Field(default=False, description="Whether to pin this memory")
+    references: list[str] = Field(default_factory=list, description="Optional references")
 
 
-class SearchMemoryInput(BaseModel):
-    """Input for searching memories."""
-
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-
-    query: str = Field(
-        ...,
-        description=(
-            "Natural language search query. Describe what you're looking for "
-            "(e.g., 'user's work situation' or 'feelings about career')."
-        ),
-        min_length=2,
-        max_length=1000,
-    )
-    limit: int = Field(
-        default=10,
-        description="Maximum number of results to return.",
-        ge=1,
-        le=50,
-    )
-    category: Optional[str] = Field(
-        default=None,
-        description="Optional category filter.",
-    )
+class SearchInput(BaseModel):
+    query: str = Field(..., description="Natural language search query")
+    limit: int = Field(default=10, ge=1, le=50, description="Maximum results")
+    category: str | None = Field(default=None, description="Category filter")
 
 
 class ListRecentInput(BaseModel):
-    """Input for listing recent memories."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    limit: int = Field(
-        default=20,
-        description="Maximum number of recent memories to return.",
-        ge=1,
-        le=100,
-    )
-    category: Optional[str] = Field(
-        default=None,
-        description="Optional category filter.",
-    )
+    limit: int = Field(default=20, ge=1, le=50, description="Maximum results")
+    category: str | None = Field(default=None, description="Category filter")
 
 
 class MemoryIdInput(BaseModel):
-    """Input for operations on a specific memory by ID."""
+    memory_id: str = Field(..., description="UUID of the memory")
 
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    memory_id: str = Field(
-        ...,
-        description="UUID of the memory to operate on.",
-        min_length=1,
-    )
+class ContextInput(BaseModel):
+    mode: str = Field(default="chat", description="Context mode: coding, chat, quick, project")
+    topic: str = Field(default="", description="Optional topic hint")
 
 
 class ConsolidateInput(BaseModel):
-    """Input for memory consolidation."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    similarity_threshold: float = Field(
-        default=0.85,
-        description=(
-            "Minimum similarity for memories to be considered duplicates. "
-            "Higher = stricter matching (0.7 to 0.95)."
-        ),
-        ge=0.7,
-        le=0.95,
-    )
-    dry_run: bool = Field(
-        default=True,
-        description=(
-            "If true, only show what would be consolidated without making changes. "
-            "Set to false to actually perform the consolidation."
-        ),
-    )
+    similarity_threshold: float = Field(default=0.85, ge=0.7, le=0.95)
+    dry_run: bool = Field(default=True, description="Preview only if true")
 
 
-class SmartContextInput(BaseModel):
-    """Input for smart context retrieval."""
-
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-
-    mode: str = Field(
-        default="chat",
-        description=(
-            "Context mode. 'coding' returns dev preferences and project context "
-            "(~600 tokens). 'chat' returns broad personal context (~1200 tokens). "
-            "'quick' returns minimal essential facts (~200 tokens). 'project' "
-            "returns work/project focused context (~800 tokens)."
-        ),
-    )
-    topic: str = Field(
-        default="",
-        description=(
-            "Optional topic hint for more targeted retrieval. "
-            "E.g., 'Python MCP server' or 'career frustration' or 'retirement planning'."
-        ),
-        max_length=500,
-    )
-
-    @field_validator("mode")
-    @classmethod
-    def validate_mode(cls, v: str) -> str:
-        valid = {"coding", "chat", "quick", "project"}
-        if v.lower() not in valid:
-            raise ValueError(f"Mode must be one of: {', '.join(sorted(valid))}")
-        return v.lower()
+class ConvoSearchInput(BaseModel):
+    query: str = Field(..., description="Natural language search query")
+    limit: int = Field(default=10, ge=1, le=50, description="Maximum results")
 
 
-# ── Tool Implementations ───────────────────────────────────────────
+class SessionInput(BaseModel):
+    session_id: str = Field(..., description="Session UUID to retrieve")
+
+
+class KGAddInput(BaseModel):
+    subject: str = Field(..., description="The entity (e.g., 'Jon', 'ProjectX')")
+    predicate: str = Field(..., description="The relationship (e.g., 'works_at', 'prefers')")
+    object: str = Field(..., description="The target value (e.g., 'Microsoft', 'dark mode')")
+    valid_from: str | None = Field(default=None, description="When this became true (ISO format)")
+    source: str = Field(default="chat", description="Origin of the fact")
+
+
+class KGQueryInput(BaseModel):
+    entity: str = Field(..., description="Entity name to look up")
+    as_of: str | None = Field(default=None, description="Point-in-time query (ISO format)")
+    include_expired: bool = Field(default=False, description="Include expired facts")
+    predicate: str | None = Field(default=None, description="Filter to specific relationship")
+
+
+class KGInvalidateInput(BaseModel):
+    subject: str = Field(..., description="The entity")
+    predicate: str = Field(..., description="The relationship type")
+    object: str = Field(..., description="The old value being invalidated")
+    ended: str | None = Field(default=None, description="When it stopped being true")
+
+
+class KGEntityInput(BaseModel):
+    entity: str = Field(..., description="Entity name")
+
+
+# ---------------------------------------------------------------------------
+# Memory Tools
+# ---------------------------------------------------------------------------
 
 
 @mcp.tool(
-    name="memory_store",
-    annotations={
-        "title": "Store Memory",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    },
+    annotations={"readOnlyHint": False, "destructiveHint": False},
 )
-async def tool_memory_store(
+async def memory_store(
     content: str,
     category: str = "general",
     importance: int = 5,
@@ -248,262 +166,116 @@ async def tool_memory_store(
     Use this to save important facts, preferences, context, or any information
     that should persist across conversations. Memories are embedded and stored
     in a vector database for later semantic retrieval.
-
-    Args:
-        content (str): The memory text to store
-        category (str): Category classification
-        importance (int): 1-10 importance level
-        tags (list[str]): Optional tags
-        source (str): Where this memory came from
-        pinned (bool): Whether to pin this memory
-
-    Returns:
-        str: JSON with the stored memory's UUID and confirmation.
     """
-    params = StoreMemoryInput(
+    inp = StoreInput(
         content=content, category=category, importance=importance,
         tags=tags, source=source, pinned=pinned, references=references,
     )
-    client = await get_client(config)
-    await ensure_collection(client, config)
-
+    await ensure_tables(config)
+    vector = await get_embedding(inp.content, config)
     memory_id = await store_memory(
-        client=client,
-        config=config,
-        content=params.content,
-        category=params.category,
-        importance=params.importance,
-        tags=params.tags,
-        source=params.source,
-        pinned=params.pinned,
-        references=params.references,
+        config, inp.content, vector,
+        category=inp.category, importance=inp.importance,
+        tags=inp.tags, source=inp.source,
+        pinned=inp.pinned, references=inp.references,
     )
-
-    return json.dumps({
-        "status": "stored",
-        "memory_id": memory_id,
-        "content_preview": params.content[:100],
-        "category": params.category,
-        "importance": params.importance,
-        "pinned": params.pinned,
-    }, indent=2)
+    logger.info("Stored memory %s", memory_id)
+    return json.dumps({"memory_id": memory_id, "status": "stored"})
 
 
-@mcp.tool(
-    name="memory_search",
-    annotations={
-        "title": "Search Memories",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
-async def tool_memory_search(
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_search(
     query: str,
     limit: int = 10,
-    category: Optional[str] = None,
+    category: str | None = None,
 ) -> str:
     """Search stored memories using semantic similarity.
 
     Finds the most relevant memories for a given query, combining semantic
     similarity with recency, importance, and access frequency for ranking.
     Pinned memories are always included if remotely relevant.
-
-    Args:
-        query (str): Natural language search query
-        limit (int): Maximum results to return
-        category (str, optional): Category filter
-
-    Returns:
-        str: JSON array of matching memories with scores.
     """
-    client = await get_client(config)
-    await ensure_collection(client, config)
+    inp = SearchInput(query=query, limit=limit, category=category)
+    await ensure_tables(config)
+    vector = await get_embedding(inp.query, config)
+    results = await search_memories(config, vector, limit=inp.limit, category=inp.category)
 
-    results = await search_memories(
-        client=client,
-        config=config,
-        query=query,
-        limit=limit,
-        category=category,
-    )
+    # Re-rank using composite scoring
+    results = rank_results(results, config)
 
-    return json.dumps({
-        "query": query,
-        "result_count": len(results),
-        "memories": results,
-    }, indent=2)
+    # Update access tracking for top results (non-blocking, fire-and-forget)
+    for r in results[:5]:
+        try:
+            await update_access(config, r["id"])
+        except Exception:
+            pass
+
+    return json.dumps(results)
 
 
-@mcp.tool(
-    name="memory_list_recent",
-    annotations={
-        "title": "List Recent Memories",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_memory_list_recent(
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_list_recent(
     limit: int = 20,
-    category: Optional[str] = None,
+    category: str | None = None,
 ) -> str:
     """List the most recently stored memories.
 
     Returns memories sorted by creation time (newest first). Useful for
     reviewing what has been recently stored or getting an overview.
-
-    Args:
-        limit (int): Maximum results
-        category (str, optional): Category filter
-
-    Returns:
-        str: JSON array of recent memories.
     """
-    client = await get_client(config)
-    await ensure_collection(client, config)
-
-    results = await list_recent_memories(
-        client=client,
-        config=config,
-        limit=limit,
-        category=category,
-    )
-
-    return json.dumps({
-        "result_count": len(results),
-        "memories": results,
-    }, indent=2)
+    inp = ListRecentInput(limit=limit, category=category)
+    await ensure_tables(config)
+    results = await list_recent_memories(config, limit=inp.limit, category=inp.category)
+    return json.dumps(results)
 
 
-@mcp.tool(
-    name="memory_pin",
-    annotations={
-        "title": "Pin Memory",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_memory_pin(memory_id: str) -> str:
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+async def memory_pin(memory_id: str) -> str:
     """Pin a memory so it always surfaces when remotely relevant.
 
     Pinned memories bypass normal ranking and appear in search results
     whenever the query has even moderate similarity.
-
-    Args:
-        memory_id (str): UUID of the memory to pin.
-
-    Returns:
-        str: Confirmation message.
     """
-    client = await get_client(config)
-    await pin_memory(client, config, memory_id)
-    return json.dumps({
-        "status": "pinned",
-        "memory_id": memory_id,
-    })
+    await ensure_tables(config)
+    await pin_memory(config, memory_id)
+    return json.dumps({"status": "pinned", "memory_id": memory_id})
 
 
-@mcp.tool(
-    name="memory_unpin",
-    annotations={
-        "title": "Unpin Memory",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_memory_unpin(memory_id: str) -> str:
-    """Remove pin from a memory, restoring normal ranking behavior.
-
-    Args:
-        memory_id (str): UUID of the memory to unpin.
-
-    Returns:
-        str: Confirmation message.
-    """
-    client = await get_client(config)
-    await unpin_memory(client, config, memory_id)
-    return json.dumps({
-        "status": "unpinned",
-        "memory_id": memory_id,
-    })
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+async def memory_unpin(memory_id: str) -> str:
+    """Remove pin from a memory, restoring normal ranking behavior."""
+    await ensure_tables(config)
+    await unpin_memory(config, memory_id)
+    return json.dumps({"status": "unpinned", "memory_id": memory_id})
 
 
-@mcp.tool(
-    name="memory_forget",
-    annotations={
-        "title": "Forget Memory",
-        "readOnlyHint": False,
-        "destructiveHint": True,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_memory_forget(memory_id: str) -> str:
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True})
+async def memory_forget(memory_id: str) -> str:
     """Permanently delete a specific memory.
 
     This action is irreversible. The memory and its vector will be
     removed from the database.
-
-    Args:
-        memory_id (str): UUID of the memory to delete.
-
-    Returns:
-        str: Confirmation message.
     """
-    client = await get_client(config)
-    await forget_memory(client, config, memory_id)
-    return json.dumps({
-        "status": "deleted",
-        "memory_id": memory_id,
-    })
+    await ensure_tables(config)
+    await forget_memory(config, memory_id)
+    return json.dumps({"status": "deleted", "memory_id": memory_id})
 
 
-@mcp.tool(
-    name="memory_stats",
-    annotations={
-        "title": "Memory Statistics",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_memory_stats() -> str:
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_stats() -> str:
     """Get statistics about the memory collection.
 
     Shows total count, category breakdown, source breakdown,
-    pinned/archived counts, and other metadata.
-
-    Returns:
-        str: JSON with memory statistics.
+    pinned/archived counts, and embedding model info.
     """
-    client = await get_client(config)
-    await ensure_collection(client, config)
-    stats = await get_memory_stats(client, config)
-    return json.dumps(stats, indent=2)
+    await ensure_tables(config)
+    stats = await get_memory_stats(config)
+    stats["embedding"] = get_model_info(config)
+    return json.dumps(stats)
 
 
-@mcp.tool(
-    name="memory_context",
-    annotations={
-        "title": "Smart Context Retrieval",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
-async def tool_memory_context(
-    mode: str = "chat",
-    topic: str = "",
-) -> str:
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_context(mode: str = "chat", topic: str = "") -> str:
     """Retrieve a curated context blob optimized for the current situation.
 
     Intelligently selects and ranks memories based on the interaction mode.
@@ -515,136 +287,94 @@ async def tool_memory_context(
     - chat: Broad personal context, relationships, life (~1200 tokens)
     - quick: Just essential facts, minimal injection (~200 tokens)
     - project: Work tasks, goals, project details (~800 tokens)
-
-    Args:
-        mode (str): The context retrieval mode
-        topic (str): Optional topic hint for targeting
-
-    Returns:
-        str: JSON with curated memories and token estimate.
     """
-    params = SmartContextInput(mode=mode, topic=topic)
-    client = await get_client(config)
-    await ensure_collection(client, config)
-
-    result = await get_smart_context(
-        client=client,
-        config=config,
-        mode=params.mode,
-        topic=params.topic,
-    )
-
-    return json.dumps(result, indent=2)
-
-
-@mcp.tool(
-    name="memory_consolidate",
-    annotations={
-        "title": "Consolidate Memories",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    },
-)
-async def tool_memory_consolidate(
-    similarity_threshold: float = 0.85,
-    dry_run: bool = True,
-) -> str:
-    """Find and optionally merge clusters of highly similar memories.
-
-    Identifies groups of near-duplicate memories that could be consolidated
-    into single, cleaner entries. Use dry_run=true first to preview.
-
-    When dry_run=false, this will:
-    1. Find clusters of similar memories
-    2. Archive (soft-delete) all but the most important in each cluster
-    3. Return a summary of what was consolidated
-
-    The caller (Claude) should review clusters and create new consolidated
-    memories as needed before archiving.
-
-    Args:
-        similarity_threshold (float): How similar memories must be (0.7-0.95)
-        dry_run (bool): Preview only if true
-
-    Returns:
-        str: JSON with clusters found and actions taken.
-    """
-    client = await get_client(config)
-    await ensure_collection(client, config)
-
-    clusters = await find_similar_clusters(
-        client=client,
-        config=config,
-        threshold=similarity_threshold,
-    )
-
-    if not clusters:
-        return json.dumps({
-            "status": "no_clusters_found",
-            "message": "No groups of similar memories found at the current threshold.",
-        })
-
-    result = {
-        "clusters_found": len(clusters),
-        "clusters": [],
+    mode_configs = {
+        "coding": {"query": "coding preferences tools IDE language style", "limit": 8, "max_chars": 2400},
+        "chat": {"query": "personal life relationships preferences interests", "limit": 15, "max_chars": 4800},
+        "quick": {"query": "essential facts identity preferences", "limit": 5, "max_chars": 800},
+        "project": {"query": "work projects tasks goals deadlines", "limit": 10, "max_chars": 3200},
     }
 
-    for i, cluster in enumerate(clusters):
-        cluster_info = {
-            "cluster_id": i + 1,
-            "memory_count": len(cluster),
-            "memories": cluster,
-        }
+    cfg = mode_configs.get(mode, mode_configs["chat"])
+    search_query = f"{cfg['query']} {topic}".strip() if topic else cfg["query"]
 
-        if not dry_run:
-            sorted_by_importance = sorted(
-                cluster,
-                key=lambda m: (m.get("pinned", False), m.get("importance", 5)),
-                reverse=True,
-            )
-            keeper = sorted_by_importance[0]
-            archived_ids = []
+    await ensure_tables(config)
+    vector = await get_embedding(search_query, config)
+    results = await search_memories(config, vector, limit=cfg["limit"])
+    results = rank_results(results, config)
 
-            for memory in sorted_by_importance[1:]:
-                await archive_memory(client, config, memory["id"])
-                archived_ids.append(memory["id"])
+    # Trim to token budget (rough: 4 chars per token)
+    memories = []
+    total_chars = 0
+    for r in results:
+        content = r.get("content", "")
+        if total_chars + len(content) > cfg["max_chars"]:
+            break
+        memories.append(r)
+        total_chars += len(content)
 
-            cluster_info["action"] = "consolidated"
-            cluster_info["kept_id"] = keeper["id"]
-            cluster_info["archived_ids"] = archived_ids
-        else:
-            cluster_info["action"] = "dry_run (no changes made)"
-
-        result["clusters"].append(cluster_info)
-
-    result["status"] = "consolidated" if not dry_run else "dry_run"
-
-    return json.dumps(result, indent=2)
+    return json.dumps({
+        "mode": mode,
+        "topic": topic,
+        "memories": memories,
+        "token_estimate": total_chars // 4,
+    })
 
 
-# ── Knowledge Graph Tools ──────────────────────────────────────────
-#
-# Temporal entity-relationship graph (SQLite, instant, no network cost).
-# Complements vector search for structured facts and relationships.
+# ---------------------------------------------------------------------------
+# Conversation Search Tools
+# ---------------------------------------------------------------------------
 
 
-@mcp.tool(
-    name="memory_kg_add",
-    annotations={
-        "title": "Add Knowledge Graph Fact",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_kg_add(
+@mcp.tool(annotations={"readOnlyHint": True})
+async def conversation_search(query: str, limit: int = 10) -> str:
+    """Search through ingested Copilot CLI conversations.
+
+    Finds conversation turns that are semantically similar to the query.
+    Results include the session context, speaker role, and timestamp.
+    Use this to find past discussions, decisions, or work done in previous sessions.
+    """
+    inp = ConvoSearchInput(query=query, limit=limit)
+    await ensure_tables(config)
+    vector = await get_embedding(inp.query, config)
+    results = await search_conversations(config, vector, limit=inp.limit)
+    return json.dumps(results)
+
+
+@mcp.tool(annotations={"readOnlyHint": True})
+async def conversation_get_session(session_id: str) -> str:
+    """Retrieve all turns from a specific Copilot CLI session.
+
+    Returns the full conversation in chronological order. Use this after
+    finding a relevant turn via conversation_search to get the full context.
+    """
+    await ensure_tables(config)
+    turns = await get_session_turns(config, session_id)
+    return json.dumps(turns)
+
+
+@mcp.tool(annotations={"readOnlyHint": True})
+async def conversation_stats() -> str:
+    """Get statistics about ingested conversations.
+
+    Shows total turns, unique sessions, and date range of ingested data.
+    """
+    await ensure_tables(config)
+    stats = await get_conversation_stats(config)
+    return json.dumps(stats)
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Graph Tools
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+async def memory_kg_add(
     subject: str,
     predicate: str,
     object: str,
-    valid_from: Optional[str] = None,
+    valid_from: str | None = None,
     source: str = "chat",
 ) -> str:
     """Add a fact or relationship to the knowledge graph.
@@ -654,42 +384,20 @@ async def tool_kg_add(
 
     Use for facts that vector search handles poorly: names, roles,
     dates, relationships, project assignments, preferences that change.
-
-    Args:
-        subject (str): The entity (e.g., "Jon", "ProjectX", "Claude")
-        predicate (str): The relationship type (e.g., "works_at", "uses", "prefers", "assigned_to")
-        object (str): The target value (e.g., "Microsoft", "Python", "dark mode")
-        valid_from (str): When this became true (ISO format). Defaults to now.
-        source (str): Origin of the fact ("chat", "import", "inferred")
-
-    Returns:
-        str: JSON with the triple details and its ID.
     """
-    result = kg.add(
-        subject=subject.strip(),
-        predicate=predicate.strip(),
-        obj=object.strip(),
-        valid_from=valid_from,
-        source=source,
-    )
-    return json.dumps(result, indent=2)
+    inp = KGAddInput(subject=subject, predicate=predicate, object=object,
+                     valid_from=valid_from, source=source)
+    result = kg.add(inp.subject, inp.predicate, inp.object,
+                    valid_from=inp.valid_from, source=inp.source)
+    return json.dumps(result)
 
 
-@mcp.tool(
-    name="memory_kg_query",
-    annotations={
-        "title": "Query Knowledge Graph",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_kg_query(
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_kg_query(
     entity: str,
-    as_of: Optional[str] = None,
+    as_of: str | None = None,
     include_expired: bool = False,
-    predicate: Optional[str] = None,
+    predicate: str | None = None,
 ) -> str:
     """Query all facts about an entity from the knowledge graph.
 
@@ -698,45 +406,20 @@ async def tool_kg_query(
 
     Much faster than vector search for structured lookups like:
     "Who works at X?", "What tools does Jon use?", "When did Y start?"
-
-    Args:
-        entity (str): The entity name to look up.
-        as_of (str): Point-in-time query (ISO format). None = current facts only.
-        include_expired (bool): If true, also return facts that are no longer valid.
-        predicate (str): Optional filter to a specific relationship type.
-
-    Returns:
-        str: JSON with matching facts.
     """
-    facts = kg.query(
-        entity=entity.strip(),
-        as_of=as_of,
-        include_expired=include_expired,
-        predicate=predicate,
-    )
-    return json.dumps({
-        "entity": entity,
-        "as_of": as_of or "current",
-        "fact_count": len(facts),
-        "facts": facts,
-    }, indent=2)
+    inp = KGQueryInput(entity=entity, as_of=as_of, include_expired=include_expired,
+                       predicate=predicate)
+    result = kg.query(inp.entity, as_of=inp.as_of,
+                      include_expired=inp.include_expired, predicate=inp.predicate)
+    return json.dumps(result)
 
 
-@mcp.tool(
-    name="memory_kg_invalidate",
-    annotations={
-        "title": "Invalidate Knowledge Graph Fact",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_kg_invalidate(
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+async def memory_kg_invalidate(
     subject: str,
     predicate: str,
     object: str,
-    ended: Optional[str] = None,
+    ended: str | None = None,
 ) -> str:
     """Mark a fact as no longer valid (soft-expire).
 
@@ -747,86 +430,121 @@ async def tool_kg_invalidate(
 
     Use when facts change: role changes, project reassignments,
     tool switches, preference updates.
-
-    Args:
-        subject (str): The entity.
-        predicate (str): The relationship type.
-        object (str): The old value being invalidated.
-        ended (str): When it stopped being true (ISO format). Defaults to now.
-
-    Returns:
-        str: JSON with status and count of affected triples.
     """
-    result = kg.invalidate(
-        subject=subject.strip(),
-        predicate=predicate.strip(),
-        obj=object.strip(),
-        ended=ended,
-    )
-    return json.dumps(result, indent=2)
+    inp = KGInvalidateInput(subject=subject, predicate=predicate,
+                            object=object, ended=ended)
+    result = kg.invalidate(inp.subject, inp.predicate, inp.object, ended=inp.ended)
+    return json.dumps(result)
 
 
-@mcp.tool(
-    name="memory_kg_timeline",
-    annotations={
-        "title": "Entity Timeline",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_kg_timeline(entity: str) -> str:
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_kg_timeline(entity: str) -> str:
     """Get the chronological story of an entity.
 
     Returns ALL facts (current and expired) involving this entity,
     sorted by time. Shows how things evolved: role changes, project
     history, relationship developments.
-
-    Args:
-        entity (str): The entity name.
-
-    Returns:
-        str: JSON with chronologically sorted facts.
     """
-    events = kg.timeline(entity.strip())
-    return json.dumps({
-        "entity": entity,
-        "event_count": len(events),
-        "timeline": events,
-    }, indent=2)
+    result = kg.timeline(entity)
+    return json.dumps(result)
 
 
-@mcp.tool(
-    name="memory_kg_stats",
-    annotations={
-        "title": "Knowledge Graph Statistics",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
-async def tool_kg_stats() -> str:
+@mcp.tool(annotations={"readOnlyHint": True})
+async def memory_kg_stats() -> str:
     """Get overview statistics of the knowledge graph.
 
     Shows total facts, active vs expired, unique entities, relationship
     types, and top entities by fact count.
-
-    Returns:
-        str: JSON with graph statistics.
     """
-    stats = kg.stats()
-    return json.dumps(stats, indent=2)
+    result = kg.stats()
+    return json.dumps(result)
 
 
-# ── Server Entry Point ─────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Consolidation Tool
+# ---------------------------------------------------------------------------
 
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+async def memory_consolidate(
+    similarity_threshold: float = 0.85,
+    dry_run: bool = True,
+) -> str:
+    """Find and optionally merge clusters of highly similar memories.
+
+    Identifies groups of near-duplicate memories that could be consolidated
+    into single, cleaner entries. Use dry_run=true first to preview.
+
+    When dry_run=false, this will archive all but the most important
+    memory in each cluster. Review clusters first before archiving.
+    """
+    await ensure_tables(config)
+
+    # Get all non-archived memories
+    all_memories = await list_recent_memories(config, limit=10000)
+
+    if len(all_memories) < 2:
+        return json.dumps({"clusters": [], "message": "Not enough memories to consolidate"})
+
+    # Embed all content for comparison
+    contents = [m["content"] for m in all_memories]
+    vectors = await get_embeddings_batch(contents, config)
+
+    # Greedy clustering
+    clusters: list[list[dict]] = []
+    used = set()
+
+    for i, mem_i in enumerate(all_memories):
+        if i in used:
+            continue
+        cluster = [mem_i]
+        for j, mem_j in enumerate(all_memories):
+            if j <= i or j in used:
+                continue
+            # Cosine similarity via dot product (vectors are normalized)
+            sim = sum(a * b for a, b in zip(vectors[i], vectors[j]))
+            if sim >= similarity_threshold:
+                cluster.append(mem_j)
+                used.add(j)
+        if len(cluster) >= 2:
+            used.add(i)
+            clusters.append(cluster)
+
+    if not clusters:
+        return json.dumps({"clusters": [], "message": "No similar clusters found"})
+
+    if dry_run:
+        summary = []
+        for cluster in clusters:
+            summary.append({
+                "size": len(cluster),
+                "memories": [{"id": m["id"], "content": m["content"][:100]} for m in cluster],
+            })
+        return json.dumps({"clusters": summary, "dry_run": True})
+
+    # Archive all but keeper (highest importance) in each cluster
+    archived_count = 0
+    for cluster in clusters:
+        sorted_by_importance = sorted(cluster, key=lambda m: m.get("importance", 5), reverse=True)
+        for mem in sorted_by_importance[1:]:
+            await archive_memory(config, mem["id"])
+            archived_count += 1
+
+    return json.dumps({
+        "clusters_found": len(clusters),
+        "archived": archived_count,
+        "dry_run": False,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     transport = "stdio"
     if "--http" in sys.argv:
         transport = "streamable-http"
 
-    print(f"Starting Memory MCP Server (transport={transport})...", file=sys.stderr)
+    logger.info("Starting Memory MCP Server v2 (transport=%s)", transport)
     mcp.run(transport=transport)

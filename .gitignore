@@ -1,24 +1,10 @@
-# Vector database storage
-qdrant_data/
-
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
 .venv/
-venv/
+__pycache__/
+*.pyc
+lancedb_data/
+*.db
+ingestion_state.db
 *.egg-info/
-
-# Environment / secrets
+dist/
+build/
 .env
-.env.*
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# OS
-Thumbs.db
-.DS_Store

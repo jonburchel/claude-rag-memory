@@ -1,4 +1,9 @@
-"""Composite scoring and decay functions for memory ranking."""
+"""Scoring and ranking module for Memory MCP Server v2.
+
+Pure functions for computing composite relevance scores from four signals:
+similarity, recency, importance, and access frequency. All functions are
+side-effect-free and perform no I/O.
+"""
 
 import math
 from datetime import datetime, timezone
@@ -6,99 +11,176 @@ from datetime import datetime, timezone
 from config import Config
 
 
-def compute_recency_score(
-    created_at: str,
-    last_accessed: str | None = None,
-) -> float:
-    """Compute a recency score between 0 and 1.
+def _parse_timestamp(ts: str) -> datetime:
+    """Parse an ISO-8601 timestamp string to a timezone-aware datetime.
 
-    Uses exponential decay with a half-life of 30 days.
-    Takes the more recent of created_at and last_accessed.
+    Handles both 'Z' suffix and '+00:00' offset formats. Naive timestamps
+    are assumed UTC.
+    """
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _age_in_days(timestamp: str) -> float:
+    """Return the age of a timestamp in fractional days."""
+    dt = _parse_timestamp(timestamp)
+    delta = datetime.now(timezone.utc) - dt
+    return max(delta.total_seconds() / 86400.0, 0.0)
+
+
+def compute_recency_score(created_at: str, half_life_days: float = 30.0) -> float:
+    """Score from 0 to 1 based on age using exponential decay.
+
+    Returns 1.0 for a just-created memory and 0.5 when the memory is
+    exactly ``half_life_days`` old. The decay constant is derived from
+    the half-life so the curve is intuitive to configure.
 
     Args:
-        created_at: ISO format timestamp of memory creation.
-        last_accessed: ISO format timestamp of last access, or None.
+        created_at: ISO-8601 timestamp of when the memory was created.
+        half_life_days: Number of days until the score decays to 0.5.
 
     Returns:
-        Float between 0.0 and 1.0 where 1.0 is "just now".
+        A float in (0, 1].
     """
-    now = datetime.now(timezone.utc)
-
-    most_recent = datetime.fromisoformat(created_at)
-    if last_accessed:
-        accessed = datetime.fromisoformat(last_accessed)
-        if accessed > most_recent:
-            most_recent = accessed
-
-    # Ensure timezone-aware
-    if most_recent.tzinfo is None:
-        most_recent = most_recent.replace(tzinfo=timezone.utc)
-
-    days_ago = (now - most_recent).total_seconds() / 86400.0
-    half_life_days = 30.0
-
-    return math.exp(-0.693 * days_ago / half_life_days)
-
-
-def compute_frequency_score(access_count: int) -> float:
-    """Compute a frequency score between 0 and 1.
-
-    Uses logarithmic scaling so early accesses matter more.
-
-    Args:
-        access_count: Number of times memory has been accessed.
-
-    Returns:
-        Float between 0.0 and 1.0.
-    """
-    if access_count <= 0:
-        return 0.0
-    # log2(access_count + 1) / log2(101) normalizes to ~1.0 at 100 accesses
-    return min(1.0, math.log2(access_count + 1) / math.log2(101))
+    if half_life_days <= 0:
+        return 1.0
+    age = _age_in_days(created_at)
+    decay_constant = math.log(2) / half_life_days
+    return math.exp(-decay_constant * age)
 
 
 def compute_importance_score(importance: int) -> float:
-    """Normalize importance (1-10) to 0.0-1.0 range.
+    """Normalize importance (1-10) to the 0-1 range with linear scaling.
+
+    Values outside [1, 10] are clamped.
 
     Args:
-        importance: Integer importance value from 1 to 10.
+        importance: Integer importance level, ideally 1 through 10.
 
     Returns:
-        Float between 0.0 and 1.0.
+        A float in [0, 1].
     """
-    return max(0.0, min(1.0, (importance - 1) / 9.0))
+    clamped = max(1, min(10, importance))
+    return (clamped - 1) / 9.0
+
+
+def compute_frequency_score(
+    access_count: int, last_accessed: str | None = None
+) -> float:
+    """Log-scaled frequency score with optional recency decay.
+
+    Uses ``log2(1 + access_count)`` for diminishing returns on repeated
+    access, normalized to a 0-1 range (capped at 20 accesses for the
+    normalization ceiling).
+
+    When ``last_accessed`` is provided, the raw frequency score is
+    multiplied by a recency factor so that memories accessed recently
+    score higher than those accessed long ago with the same count. This
+    is the v2 improvement over v1's flat frequency scoring.
+
+    Args:
+        access_count: Number of times the memory has been accessed.
+        last_accessed: Optional ISO-8601 timestamp of the most recent access.
+
+    Returns:
+        A float in [0, 1].
+    """
+    count = max(0, access_count)
+    # log2(1 + count) with a normalization cap at 20 accesses
+    max_log = math.log2(1 + 20)
+    raw = min(math.log2(1 + count), max_log) / max_log
+
+    if last_accessed is None:
+        return raw
+
+    # Decay factor: half-life of 14 days for access recency
+    access_age = _age_in_days(last_accessed)
+    access_decay = math.exp(-math.log(2) / 14.0 * access_age)
+    return raw * access_decay
 
 
 def compute_composite_score(
     similarity: float,
-    payload: dict,
+    created_at: str,
+    importance: int,
+    access_count: int,
     config: Config,
+    last_accessed: str | None = None,
 ) -> float:
-    """Compute the final composite relevance score for a memory.
-
-    Combines semantic similarity, recency, importance, and access frequency
-    using configurable weights.
+    """Weighted combination of all four ranking signals.
 
     Args:
-        similarity: Cosine similarity score from Qdrant (0.0 to 1.0).
-        payload: The memory's payload dict containing metadata.
-        config: Server configuration with ranking weights.
+        similarity: Cosine similarity from vector search (0 to 1).
+        created_at: ISO-8601 creation timestamp.
+        importance: Importance level (1-10).
+        access_count: Total access count.
+        config: Config object providing weights and half-life.
+        last_accessed: Optional ISO-8601 timestamp of last access.
 
     Returns:
-        Composite score as a float, higher is more relevant.
+        A composite score in [0, 1].
     """
-    recency = compute_recency_score(
-        payload.get("created_at", datetime.now(timezone.utc).isoformat()),
-        payload.get("last_accessed"),
-    )
-    importance = compute_importance_score(payload.get("importance", 5))
-    frequency = compute_frequency_score(payload.get("access_count", 0))
+    sim = max(0.0, min(1.0, similarity))
+    rec = compute_recency_score(created_at, config.recency_half_life_days)
+    imp = compute_importance_score(importance)
+    freq = compute_frequency_score(access_count, last_accessed)
 
     score = (
-        similarity * config.weight_similarity
-        + recency * config.weight_recency
-        + importance * config.weight_importance
-        + frequency * config.weight_frequency
+        config.weight_similarity * sim
+        + config.weight_recency * rec
+        + config.weight_importance * imp
+        + config.weight_frequency * freq
     )
+    return max(0.0, min(1.0, score))
 
-    return score
+
+def _distance_to_similarity(distance: float) -> float:
+    """Convert a L2/cosine distance to a 0-1 similarity score.
+
+    LanceDB returns ``_distance`` where 0 = identical. We convert using
+    ``1 / (1 + distance)`` which maps 0 -> 1.0 and large distances -> 0.
+    """
+    return 1.0 / (1.0 + max(0.0, distance))
+
+
+def rank_results(results: list[dict], config: Config) -> list[dict]:
+    """Re-rank search results using composite scoring.
+
+    Each result dict is expected to contain:
+        - ``_distance``: raw distance from vector search
+        - ``created_at``: ISO-8601 creation timestamp
+        - ``importance``: integer 1-10
+        - ``access_count``: integer >= 0
+        - ``last_accessed``: optional ISO-8601 timestamp
+
+    A ``score`` key is added to each result. The list is returned sorted
+    by score descending (best match first). Results missing required
+    fields are assigned a score of 0 and sorted to the end.
+
+    Args:
+        results: List of result dicts from vector search.
+        config: Config object providing ranking weights.
+
+    Returns:
+        The same list, mutated with ``score`` keys and sorted descending.
+    """
+    for r in results:
+        try:
+            similarity = _distance_to_similarity(r.get("_distance", 1.0))
+            r["score"] = compute_composite_score(
+                similarity=similarity,
+                created_at=r["created_at"],
+                importance=r.get("importance", 5),
+                access_count=r.get("access_count", 0),
+                config=config,
+                last_accessed=r.get("last_accessed"),
+            )
+        except (KeyError, TypeError, ValueError):
+            r["score"] = 0.0
+
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results

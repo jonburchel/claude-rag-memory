@@ -1,166 +1,206 @@
-"""OpenAI embedding generation with persistent HTTP client and LRU cache."""
+"""Local embedding engine for Memory MCP Server v2.
 
+Uses sentence-transformers for fully local, zero-API-key embeddings.
+Model is lazy-loaded on first use so the server starts fast.
+Includes an LRU cache (thread-safe, SHA256-keyed) to avoid redundant work.
+"""
+
+import asyncio
 import hashlib
+import logging
+import threading
 from collections import OrderedDict
+from typing import TYPE_CHECKING
 
-import httpx
+import numpy as np
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 from config import Config
 
-# Persistent HTTP client (reuses TCP connections across calls)
-_http_client: httpx.AsyncClient | None = None
+logger = logging.getLogger(__name__)
 
-# LRU embedding cache: hash(text) -> embedding vector
-# 256 entries * ~12KB each = ~3MB max memory, covers typical session usage
-_CACHE_MAX = 256
-_embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+# ---------------------------------------------------------------------------
+# Module-level state (lazy-loaded, shared across calls)
+# ---------------------------------------------------------------------------
+
+_model: "SentenceTransformer | None" = None
+_model_name: str | None = None
+_model_lock = threading.Lock()
+
+_cache: OrderedDict[str, list[float]] = OrderedDict()
+_cache_lock = threading.Lock()
+_cache_max_size: int = 512
+
+_cache_hits: int = 0
+_cache_misses: int = 0
 
 
-async def _get_http_client(config: Config) -> httpx.AsyncClient:
-    """Return a long-lived HTTP client with connection pooling."""
-    global _http_client
-    if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(
-            timeout=30.0,
-            headers={
-                "Authorization": f"Bearer {config.openai_api_key}",
-                "Content-Type": "application/json",
-            },
-            limits=httpx.Limits(
-                max_connections=10,
-                max_keepalive_connections=5,
-            ),
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _get_model(config: Config) -> "SentenceTransformer":
+    """Return the shared model instance, loading it on first call."""
+    global _model, _model_name
+
+    if _model is not None and _model_name == config.embedding_model:
+        return _model
+
+    with _model_lock:
+        # Double-check after acquiring lock
+        if _model is not None and _model_name == config.embedding_model:
+            return _model
+
+        from sentence_transformers import SentenceTransformer
+
+        logger.info("Loading embedding model '%s' ...", config.embedding_model)
+        _model = SentenceTransformer(config.embedding_model)
+        _model_name = config.embedding_model
+        logger.info(
+            "Model '%s' loaded (%d dimensions)",
+            config.embedding_model,
+            config.embedding_dimensions,
         )
-    return _http_client
+        return _model
 
 
 def _cache_key(text: str) -> str:
-    """Stable hash key for embedding cache."""
+    """Deterministic SHA-256 key for a text string."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _cache_get(text: str) -> list[float] | None:
-    key = _cache_key(text)
-    if key in _embedding_cache:
-        _embedding_cache.move_to_end(key)
-        return _embedding_cache[key]
-    return None
+def _cache_get(key: str) -> list[float] | None:
+    """Thread-safe cache lookup with LRU promotion."""
+    global _cache_hits, _cache_misses
+
+    with _cache_lock:
+        if key in _cache:
+            _cache.move_to_end(key)
+            _cache_hits += 1
+            return _cache[key]
+        _cache_misses += 1
+        return None
 
 
-def _cache_put(text: str, embedding: list[float]) -> None:
-    key = _cache_key(text)
-    _embedding_cache[key] = embedding
-    _embedding_cache.move_to_end(key)
-    while len(_embedding_cache) > _CACHE_MAX:
-        _embedding_cache.popitem(last=False)
+def _cache_put(key: str, embedding: list[float]) -> None:
+    """Thread-safe cache insert with eviction."""
+    with _cache_lock:
+        if key in _cache:
+            _cache.move_to_end(key)
+            _cache[key] = embedding
+            return
+        _cache[key] = embedding
+        while len(_cache) > _cache_max_size:
+            _cache.popitem(last=False)
+
+
+def _apply_config_cache_size(config: Config) -> None:
+    """Sync module cache size with config (idempotent)."""
+    global _cache_max_size
+    if _cache_max_size != config.embedding_cache_size:
+        _cache_max_size = config.embedding_cache_size
+        logger.debug("Embedding cache size set to %d", _cache_max_size)
+
+
+# ---------------------------------------------------------------------------
+# Synchronous encode (runs in thread via asyncio.to_thread)
+# ---------------------------------------------------------------------------
+
+
+def _encode_texts(texts: list[str], config: Config) -> list[list[float]]:
+    """Encode a batch of texts synchronously. Called from a worker thread."""
+    model = _get_model(config)
+    vectors: np.ndarray = model.encode(
+        texts, show_progress_bar=False, normalize_embeddings=True
+    )
+    return vectors.tolist()
+
+
+# ---------------------------------------------------------------------------
+# Public async API
+# ---------------------------------------------------------------------------
 
 
 async def get_embedding(text: str, config: Config) -> list[float]:
-    """Generate an embedding vector for the given text using OpenAI API.
+    """Get the embedding vector for a single text string.
 
-    Uses an in-memory LRU cache to avoid redundant API calls for
-    repeated search queries. Cache hit = instant, no network.
-
-    Args:
-        text: The text to embed.
-        config: Server configuration containing API key and model settings.
-
-    Returns:
-        A list of floats representing the embedding vector.
-
-    Raises:
-        RuntimeError: If the API call fails.
+    Returns a cached result when available; otherwise computes and caches it.
+    The heavy encode() call is offloaded to a thread so the event loop stays
+    responsive.
     """
-    if not config.openai_api_key:
-        raise RuntimeError(
-            "OPENAI_API_KEY environment variable is not set. "
-            "Please set it before using the memory server."
-        )
+    _apply_config_cache_size(config)
 
-    cached = _cache_get(text)
+    key = _cache_key(text)
+    cached = _cache_get(key)
     if cached is not None:
+        logger.debug("Cache hit for text (len=%d)", len(text))
         return cached
 
-    client = await _get_http_client(config)
-    response = await client.post(
-        "https://api.openai.com/v1/embeddings",
-        json={
-            "input": text,
-            "model": config.embedding_model,
-            "dimensions": config.embedding_dimensions,
-        },
-    )
-
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"OpenAI embedding API error ({response.status_code}): "
-            f"{response.text}"
-        )
-
-    data = response.json()
-    embedding = data["data"][0]["embedding"]
-    _cache_put(text, embedding)
+    logger.debug("Cache miss, encoding text (len=%d)", len(text))
+    results = await asyncio.to_thread(_encode_texts, [text], config)
+    embedding = results[0]
+    _cache_put(key, embedding)
     return embedding
 
 
 async def get_embeddings_batch(
     texts: list[str], config: Config
 ) -> list[list[float]]:
-    """Generate embeddings for multiple texts in a single API call.
+    """Get embeddings for multiple texts, batching only the uncached ones.
 
-    Checks cache first; only sends uncached texts to the API.
-
-    Args:
-        texts: List of texts to embed.
-        config: Server configuration.
-
-    Returns:
-        List of embedding vectors in the same order as input texts.
+    Checks the cache for each text first. Any misses are sent through the
+    model in a single encode() call, then cached individually.
     """
-    if not config.openai_api_key:
-        raise RuntimeError("OPENAI_API_KEY environment variable is not set.")
-
     if not texts:
         return []
 
-    # Check cache for each text
-    results: list[list[float] | None] = []
+    _apply_config_cache_size(config)
+
+    keys = [_cache_key(t) for t in texts]
+    results: list[list[float] | None] = [None] * len(texts)
     uncached_indices: list[int] = []
     uncached_texts: list[str] = []
 
-    for i, text in enumerate(texts):
-        cached = _cache_get(text)
-        results.append(cached)
-        if cached is None:
+    for i, key in enumerate(keys):
+        cached = _cache_get(key)
+        if cached is not None:
+            results[i] = cached
+        else:
             uncached_indices.append(i)
-            uncached_texts.append(text)
+            uncached_texts.append(texts[i])
 
-    if not uncached_texts:
-        return results  # type: ignore  # all cached
-
-    client = await _get_http_client(config)
-    response = await client.post(
-        "https://api.openai.com/v1/embeddings",
-        json={
-            "input": uncached_texts,
-            "model": config.embedding_model,
-            "dimensions": config.embedding_dimensions,
-        },
-    )
-
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"OpenAI embedding API error ({response.status_code}): "
-            f"{response.text}"
+    if uncached_texts:
+        logger.debug(
+            "Batch: %d cached, %d to encode",
+            len(texts) - len(uncached_texts),
+            len(uncached_texts),
         )
+        new_embeddings = await asyncio.to_thread(
+            _encode_texts, uncached_texts, config
+        )
+        for idx, embedding in zip(uncached_indices, new_embeddings):
+            results[idx] = embedding
+            _cache_put(keys[idx], embedding)
 
-    data = response.json()
-    sorted_data = sorted(data["data"], key=lambda x: x["index"])
-    new_embeddings = [item["embedding"] for item in sorted_data]
+    return results  # type: ignore[return-value]
 
-    # Merge back and cache
-    for idx, embedding in zip(uncached_indices, new_embeddings):
-        results[idx] = embedding
-        _cache_put(texts[idx], embedding)
 
-    return results  # type: ignore
+def get_model_info(config: Config) -> dict:
+    """Return metadata about the current model and cache state."""
+    with _cache_lock:
+        cache_size = len(_cache)
+
+    return {
+        "model": config.embedding_model,
+        "dimensions": config.embedding_dimensions,
+        "loaded": _model is not None,
+        "cache": {
+            "size": cache_size,
+            "max_size": _cache_max_size,
+            "hits": _cache_hits,
+            "misses": _cache_misses,
+        },
+    }

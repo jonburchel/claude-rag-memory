@@ -1,18 +1,21 @@
 """Temporal Knowledge Graph backed by SQLite.
 
-Stores entity-relationship triples with time validity windows.
-Inspired by MemPalace's KG design, but simpler and focused on
-what vector search does poorly: structured facts, relationships,
-and temporal queries like "what was true in January?"
+Stores entity-relationship triples with time validity windows, enabling
+point-in-time queries like "what was true in January?" and chronological
+timelines of how facts evolved. All operations are synchronous SQLite
+(instant, no network cost). The graph complements the vector store for
+structured facts that vector search handles poorly.
 
-All operations are synchronous SQLite (instant, no network cost).
-The graph complements the vector store, not replaces it.
+v2: Added structured logging throughout for observability.
 """
 
-import sqlite3
+import logging
 import os
+import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 class KnowledgeGraph:
@@ -32,6 +35,7 @@ class KnowledgeGraph:
         self.db_path = db_path
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         self._init_db()
+        logger.info("KnowledgeGraph initialized at %s", db_path)
 
     def _init_db(self) -> None:
         with self._conn() as conn:
@@ -94,7 +98,6 @@ class KnowledgeGraph:
         valid_from = valid_from or now
 
         with self._conn() as conn:
-            # Idempotency: check for existing active identical triple
             existing = conn.execute(
                 """SELECT id FROM triples
                    WHERE subject = ? AND predicate = ? AND object = ?
@@ -103,6 +106,10 @@ class KnowledgeGraph:
             ).fetchone()
 
             if existing:
+                logger.debug(
+                    "Triple already exists (id=%d): %s -[%s]-> %s",
+                    existing["id"], subject, predicate, obj,
+                )
                 return {
                     "status": "already_exists",
                     "id": existing["id"],
@@ -118,6 +125,10 @@ class KnowledgeGraph:
                 (subject, predicate, obj, valid_from, source, now),
             )
 
+            logger.info(
+                "Added triple (id=%d): %s -[%s]-> %s (source=%s)",
+                cursor.lastrowid, subject, predicate, obj, source,
+            )
             return {
                 "status": "added",
                 "id": cursor.lastrowid,
@@ -145,6 +156,11 @@ class KnowledgeGraph:
         Returns:
             List of matching triples as dicts.
         """
+        logger.debug(
+            "Querying entity=%s as_of=%s include_expired=%s predicate=%s",
+            entity, as_of, include_expired, predicate,
+        )
+
         with self._conn() as conn:
             conditions = ["(t.subject = ? OR t.object = ?)"]
             params: list = [entity, entity]
@@ -154,7 +170,6 @@ class KnowledgeGraph:
                 params.append(predicate)
 
             if as_of:
-                # Facts that were valid at the given point in time
                 conditions.append("t.valid_from <= ?")
                 params.append(as_of)
                 conditions.append(
@@ -174,7 +189,9 @@ class KnowledgeGraph:
                 params,
             ).fetchall()
 
-            return [dict(row) for row in rows]
+            results = [dict(row) for row in rows]
+            logger.debug("Query returned %d results for entity=%s", len(results), entity)
+            return results
 
     def invalidate(
         self,
@@ -207,6 +224,17 @@ class KnowledgeGraph:
                 (ended, subject, predicate, obj),
             )
 
+            if cursor.rowcount > 0:
+                logger.info(
+                    "Invalidated %d triple(s): %s -[%s]-> %s (ended=%s)",
+                    cursor.rowcount, subject, predicate, obj, ended,
+                )
+            else:
+                logger.warning(
+                    "Invalidate found no active triple: %s -[%s]-> %s",
+                    subject, predicate, obj,
+                )
+
             return {
                 "status": "invalidated" if cursor.rowcount > 0 else "not_found",
                 "affected": cursor.rowcount,
@@ -228,6 +256,8 @@ class KnowledgeGraph:
         Returns:
             Chronologically sorted list of triples.
         """
+        logger.debug("Timeline requested for entity=%s", entity)
+
         with self._conn() as conn:
             rows = conn.execute(
                 """SELECT id, subject, predicate, object,
@@ -238,7 +268,9 @@ class KnowledgeGraph:
                 (entity, entity),
             ).fetchall()
 
-            return [dict(row) for row in rows]
+            results = [dict(row) for row in rows]
+            logger.debug("Timeline returned %d entries for entity=%s", len(results), entity)
+            return results
 
     def stats(self) -> dict:
         """Get overview statistics of the knowledge graph.
@@ -246,13 +278,14 @@ class KnowledgeGraph:
         Returns:
             Dict with total triples, active count, entity counts, etc.
         """
+        logger.debug("Stats requested")
+
         with self._conn() as conn:
             total = conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0]
             active = conn.execute(
                 "SELECT COUNT(*) FROM triples WHERE valid_until IS NULL"
             ).fetchone()[0]
 
-            # Unique entities (appearing as subject or object)
             entities = conn.execute(
                 """SELECT COUNT(DISTINCT e) FROM (
                        SELECT subject AS e FROM triples
@@ -261,12 +294,10 @@ class KnowledgeGraph:
                    )"""
             ).fetchone()[0]
 
-            # Unique predicates
             predicates = conn.execute(
                 "SELECT DISTINCT predicate FROM triples ORDER BY predicate"
             ).fetchall()
 
-            # Top entities by fact count
             top_entities = conn.execute(
                 """SELECT e, COUNT(*) as cnt FROM (
                        SELECT subject AS e FROM triples WHERE valid_until IS NULL
@@ -300,6 +331,12 @@ class KnowledgeGraph:
             cursor = conn.execute(
                 "DELETE FROM triples WHERE id = ?", (triple_id,)
             )
+
+            if cursor.rowcount > 0:
+                logger.info("Deleted triple id=%d", triple_id)
+            else:
+                logger.warning("Delete requested for non-existent triple id=%d", triple_id)
+
             return {
                 "status": "deleted" if cursor.rowcount > 0 else "not_found",
                 "id": triple_id,

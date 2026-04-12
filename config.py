@@ -1,60 +1,87 @@
-"""Configuration management for Memory MCP Server."""
+"""Configuration management for Memory MCP Server v2."""
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
 class Config:
     """Server configuration with sensible defaults, overridable via env vars."""
 
-    # Qdrant
-    qdrant_host: str = field(
-        default_factory=lambda: os.getenv("QDRANT_HOST", "localhost")
-    )
-    qdrant_port: int = field(
-        default_factory=lambda: int(os.getenv("QDRANT_PORT", "6333"))
-    )
-    qdrant_api_key: str | None = field(
-        default_factory=lambda: os.getenv("QDRANT_API_KEY")
-    )
-    collection_name: str = field(
-        default_factory=lambda: os.getenv("MEMORY_COLLECTION", "claude_memories")
-    )
-
-    # OpenAI Embeddings
-    openai_api_key: str = field(
-        default_factory=lambda: os.getenv("OPENAI_API_KEY", "")
-    )
-    embedding_model: str = field(
-        default_factory=lambda: os.getenv(
-            "EMBEDDING_MODEL", "text-embedding-3-small"
+    # Project paths
+    data_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("MEMORY_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
         )
     )
-    embedding_dimensions: int = 1536
+
+    # LanceDB
+    lancedb_path: Path = field(default=None)
+
+    # Embeddings (local, no API key needed)
+    embedding_model: str = field(
+        default_factory=lambda: os.getenv(
+            "EMBEDDING_MODEL", "all-MiniLM-L6-v2"
+        )
+    )
+    embedding_dimensions: int = field(
+        default_factory=lambda: int(os.getenv("EMBEDDING_DIMENSIONS", "384"))
+    )
+    embedding_cache_size: int = field(
+        default_factory=lambda: int(os.getenv("EMBEDDING_CACHE_SIZE", "512"))
+    )
 
     # Ranking weights
-    weight_similarity: float = 0.60
-    weight_recency: float = 0.15
-    weight_importance: float = 0.15
-    weight_frequency: float = 0.10
+    weight_similarity: float = field(
+        default_factory=lambda: float(os.getenv("WEIGHT_SIMILARITY", "0.60"))
+    )
+    weight_recency: float = field(
+        default_factory=lambda: float(os.getenv("WEIGHT_RECENCY", "0.15"))
+    )
+    weight_importance: float = field(
+        default_factory=lambda: float(os.getenv("WEIGHT_IMPORTANCE", "0.15"))
+    )
+    weight_frequency: float = field(
+        default_factory=lambda: float(os.getenv("WEIGHT_FREQUENCY", "0.10"))
+    )
+    recency_half_life_days: float = field(
+        default_factory=lambda: float(os.getenv("RECENCY_HALF_LIFE_DAYS", "30.0"))
+    )
 
     # Search defaults
     default_search_limit: int = 10
     max_search_limit: int = 50
-    pin_similarity_threshold: float = 0.3
+    pin_similarity_threshold: float = field(
+        default_factory=lambda: float(os.getenv("PIN_SIMILARITY_THRESHOLD", "0.4"))
+    )
 
     # Consolidation
     consolidation_similarity_threshold: float = 0.85
     consolidation_min_cluster_size: int = 3
 
-    # Knowledge Graph (SQLite, local, no network cost)
-    kg_database_path: str = field(
-        default_factory=lambda: os.getenv(
-            "KG_DATABASE_PATH",
-            os.path.join(os.path.dirname(__file__), "knowledge_graph.db"),
+    # Knowledge Graph (SQLite)
+    kg_database_path: Path = field(default=None)
+
+    # Conversation ingestion
+    copilot_session_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv(
+                "COPILOT_SESSION_DIR",
+                os.path.expanduser("~/.copilot/session-state"),
+            )
         )
     )
+    ingestion_state_path: Path = field(default=None)
+
+    def __post_init__(self):
+        """Resolve derived paths after init."""
+        if self.lancedb_path is None:
+            self.lancedb_path = self.data_dir / "lancedb_data"
+        if self.kg_database_path is None:
+            self.kg_database_path = self.data_dir / "knowledge_graph.db"
+        if self.ingestion_state_path is None:
+            self.ingestion_state_path = self.data_dir / "ingestion_state.db"
 
 
 def load_config() -> Config:
