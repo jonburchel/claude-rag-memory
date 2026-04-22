@@ -103,6 +103,21 @@ def compute_frequency_score(
     return raw * access_decay
 
 
+def compute_source_boost(source: str, config: Config) -> float:
+    """Return a multiplier based on memory source.
+
+    First-hand observations (source='chat') get a boost, bulk imports get
+    a penalty.  This prevents large imported datasets from drowning out
+    more recent, directly observed information.
+    """
+    source_lower = (source or "").lower()
+    if source_lower == "chat":
+        return config.source_boost_chat
+    if source_lower == "import":
+        return config.source_boost_import
+    return config.source_boost_default
+
+
 def compute_composite_score(
     similarity: float,
     created_at: str,
@@ -110,8 +125,9 @@ def compute_composite_score(
     access_count: int,
     config: Config,
     last_accessed: str | None = None,
+    source: str = "chat",
 ) -> float:
-    """Weighted combination of all four ranking signals.
+    """Weighted combination of all four ranking signals, with source boost.
 
     Args:
         similarity: Cosine similarity from vector search (0 to 1).
@@ -120,6 +136,7 @@ def compute_composite_score(
         access_count: Total access count.
         config: Config object providing weights and half-life.
         last_accessed: Optional ISO-8601 timestamp of last access.
+        source: Memory source ('chat', 'import', etc.).
 
     Returns:
         A composite score in [0, 1].
@@ -129,13 +146,15 @@ def compute_composite_score(
     imp = compute_importance_score(importance)
     freq = compute_frequency_score(access_count, last_accessed)
 
-    score = (
+    raw_score = (
         config.weight_similarity * sim
         + config.weight_recency * rec
         + config.weight_importance * imp
         + config.weight_frequency * freq
     )
-    return max(0.0, min(1.0, score))
+
+    boosted = raw_score * compute_source_boost(source, config)
+    return max(0.0, min(1.0, boosted))
 
 
 def _distance_to_similarity(distance: float) -> float:
@@ -178,6 +197,7 @@ def rank_results(results: list[dict], config: Config) -> list[dict]:
                 access_count=r.get("access_count", 0),
                 config=config,
                 last_accessed=r.get("last_accessed"),
+                source=r.get("source", "chat"),
             )
         except (KeyError, TypeError, ValueError):
             r["score"] = 0.0

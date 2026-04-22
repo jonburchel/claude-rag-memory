@@ -8,3 +8,5 @@ ingestion_state.db
 dist/
 build/
 .env
+logs/
+_task_*.xml

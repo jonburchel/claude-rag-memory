@@ -34,10 +34,10 @@ class Config:
 
     # Ranking weights
     weight_similarity: float = field(
-        default_factory=lambda: float(os.getenv("WEIGHT_SIMILARITY", "0.60"))
+        default_factory=lambda: float(os.getenv("WEIGHT_SIMILARITY", "0.55"))
     )
     weight_recency: float = field(
-        default_factory=lambda: float(os.getenv("WEIGHT_RECENCY", "0.15"))
+        default_factory=lambda: float(os.getenv("WEIGHT_RECENCY", "0.20"))
     )
     weight_importance: float = field(
         default_factory=lambda: float(os.getenv("WEIGHT_IMPORTANCE", "0.15"))
@@ -47,6 +47,17 @@ class Config:
     )
     recency_half_life_days: float = field(
         default_factory=lambda: float(os.getenv("RECENCY_HALF_LIFE_DAYS", "30.0"))
+    )
+
+    # Source-aware scoring: boost first-hand observations, penalize bulk imports
+    source_boost_chat: float = field(
+        default_factory=lambda: float(os.getenv("SOURCE_BOOST_CHAT", "1.10"))
+    )
+    source_boost_import: float = field(
+        default_factory=lambda: float(os.getenv("SOURCE_BOOST_IMPORT", "0.90"))
+    )
+    source_boost_default: float = field(
+        default_factory=lambda: float(os.getenv("SOURCE_BOOST_DEFAULT", "1.0"))
     )
 
     # Search defaults

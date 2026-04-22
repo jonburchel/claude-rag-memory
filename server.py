@@ -10,7 +10,16 @@ No external API keys or Docker containers required.
 
 import json
 import logging
+import os
 import sys
+from pathlib import Path
+
+# pythonw.exe sets stdout/stderr to None, which crashes uvicorn and other
+# libraries that write directly to them. Redirect to devnull early.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field, field_validator
@@ -39,11 +48,15 @@ from ranking import rank_results
 # Logging setup
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    stream=sys.stderr,
-)
+# pythonw.exe sets sys.stderr to None; fall back to a NullHandler in that case
+if sys.stderr is not None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        stream=sys.stderr,
+    )
+else:
+    logging.basicConfig(level=logging.INFO, handlers=[logging.NullHandler()])
 logger = logging.getLogger("memory_mcp")
 
 # ---------------------------------------------------------------------------
@@ -538,6 +551,43 @@ async def memory_consolidate(
 
 
 # ---------------------------------------------------------------------------
+# Startup helpers
+# ---------------------------------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _cleanup_port(port: int) -> None:
+    """Kill any process already bound to our port (orphan from a crashed run)."""
+    import signal
+    import socket
+    import subprocess as _sp
+
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+    except (OSError, socket.timeout):
+        return  # Port is free, nothing to do
+
+    # Port is in use; find the PID via netstat and terminate it
+    result = _sp.run(
+        ["netstat", "-ano", "-p", "TCP"],
+        capture_output=True, text=True,
+    )
+    for line in result.stdout.splitlines():
+        if f":{port}" in line and "LISTENING" in line:
+            parts = line.split()
+            try:
+                pid = int(parts[-1])
+                if pid == os.getpid():
+                    continue
+                logger.warning("Killing orphan process %d on port %d", pid, port)
+                os.kill(pid, signal.SIGTERM)
+            except (ValueError, OSError) as e:
+                logger.warning("Could not kill orphan: %s", e)
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -545,6 +595,70 @@ if __name__ == "__main__":
     transport = "stdio"
     if "--http" in sys.argv:
         transport = "streamable-http"
+        port = 5123
+        if "--port" in sys.argv:
+            idx = sys.argv.index("--port")
+            port = int(sys.argv[idx + 1])
+        mcp.settings.host = "127.0.0.1"
+        mcp.settings.port = port
 
-    logger.info("Starting Memory MCP Server v2 (transport=%s)", transport)
-    mcp.run(transport=transport)
+    if "--supervised" in sys.argv and transport == "streamable-http":
+        import subprocess, time
+        from logging.handlers import RotatingFileHandler
+
+        # Log supervisor events to file for post-mortem diagnostics
+        log_dir = BASE_DIR / "logs"
+        log_dir.mkdir(exist_ok=True)
+        fh = RotatingFileHandler(
+            log_dir / "supervisor.log", maxBytes=1_000_000, backupCount=3,
+        )
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s: %(message)s"))
+        logger.addHandler(fh)
+
+        args = [sys.executable, __file__, "--http", "--port", str(port)]
+        cooldown = 5
+        max_cooldown = 60
+
+        logger.info("Supervisor: starting (PID %d)", os.getpid())
+
+        while True:
+            _cleanup_port(port)
+            logger.info("Supervisor: launching server on port %s", port)
+            start = time.time()
+            try:
+                proc = subprocess.run(args)
+                returncode = proc.returncode
+            except KeyboardInterrupt:
+                # CTRL+C from sleep/wake or session teardown; survive and restart
+                logger.warning("Supervisor: caught KeyboardInterrupt, will restart")
+                returncode = -1
+
+            elapsed = time.time() - start
+            logger.warning(
+                "Supervisor: server exited (code %s) after %.0fs",
+                returncode, elapsed,
+            )
+
+            if elapsed > 120:
+                cooldown = 5  # was stable, reset backoff
+
+            time.sleep(cooldown)
+            cooldown = min(cooldown * 2, max_cooldown)
+    else:
+        # When running under pythonw.exe (no console), add a file handler
+        # so the child server's logs aren't lost
+        if sys.stderr is None and transport == "streamable-http":
+            from logging.handlers import RotatingFileHandler
+
+            log_dir = BASE_DIR / "logs"
+            log_dir.mkdir(exist_ok=True)
+            fh = RotatingFileHandler(
+                log_dir / "server.log", maxBytes=1_000_000, backupCount=3,
+            )
+            fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s: %(message)s"))
+            logging.getLogger().addHandler(fh)
+
+        if transport == "streamable-http":
+            _cleanup_port(port)
+        logger.info("Starting Memory MCP Server v2 (transport=%s)", transport)
+        mcp.run(transport=transport)
