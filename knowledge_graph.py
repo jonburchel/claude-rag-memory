@@ -273,6 +273,31 @@ class KnowledgeGraph:
             logger.debug("Timeline returned %d entries for entity=%s", len(results), entity)
             return results
 
+    def get_all_active(self, limit: int = 50) -> list[dict]:
+        """Get all active (non-expired) facts, ordered by recency.
+
+        Args:
+            limit: Maximum number of facts to return.
+
+        Returns:
+            List of active triples as compact dicts (subject, predicate, object).
+        """
+        logger.debug("get_all_active limit=%d", limit)
+
+        with self._conn() as conn:
+            rows = conn.execute(
+                """SELECT subject, predicate, object, valid_from, source
+                   FROM triples
+                   WHERE valid_until IS NULL
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (limit,),
+            ).fetchall()
+
+            results = [dict(row) for row in rows]
+            logger.debug("get_all_active returned %d facts", len(results))
+            return results
+
     def stats(self) -> dict:
         """Get overview statistics of the knowledge graph.
 

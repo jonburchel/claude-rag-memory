@@ -162,6 +162,15 @@ class KGEntityInput(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _mark_briefing_stale() -> None:
+    """Mark the briefing as stale after a mutation."""
+    try:
+        from briefing import BriefingGenerator
+        BriefingGenerator.mark_stale(config)
+    except Exception:
+        pass  # Non-critical; briefing will regenerate on next watcher cycle
+
+
 @mcp.tool(
     annotations={"readOnlyHint": False, "destructiveHint": False},
 )
@@ -193,6 +202,7 @@ async def memory_store(
         pinned=inp.pinned, references=inp.references,
     )
     logger.info("Stored memory %s", memory_id)
+    _mark_briefing_stale()
     return json.dumps({"memory_id": memory_id, "status": "stored"})
 
 
@@ -251,6 +261,7 @@ async def memory_pin(memory_id: str) -> str:
     """
     await ensure_tables(config)
     await pin_memory(config, memory_id)
+    _mark_briefing_stale()
     return json.dumps({"status": "pinned", "memory_id": memory_id})
 
 
@@ -259,6 +270,7 @@ async def memory_unpin(memory_id: str) -> str:
     """Remove pin from a memory, restoring normal ranking behavior."""
     await ensure_tables(config)
     await unpin_memory(config, memory_id)
+    _mark_briefing_stale()
     return json.dumps({"status": "unpinned", "memory_id": memory_id})
 
 
@@ -271,6 +283,7 @@ async def memory_forget(memory_id: str) -> str:
     """
     await ensure_tables(config)
     await forget_memory(config, memory_id)
+    _mark_briefing_stale()
     return json.dumps({"status": "deleted", "memory_id": memory_id})
 
 
@@ -301,6 +314,25 @@ async def memory_context(mode: str = "chat", topic: str = "") -> str:
     - quick: Just essential facts, minimal injection (~200 tokens)
     - project: Work tasks, goals, project details (~800 tokens)
     """
+    from briefing import BriefingGenerator
+
+    # Fast path: if we have a fresh briefing and no specific topic,
+    # return it instantly without any embedding or search.
+    if not topic:
+        cached = BriefingGenerator.get_cached(config)
+        if cached is not None:
+            return json.dumps({
+                "mode": mode,
+                "topic": topic,
+                "source": "briefing",
+                "generated_at": cached.get("generated_at", ""),
+                "recent_sessions": cached.get("recent_sessions", []),
+                "key_memories": cached.get("key_memories", []),
+                "active_facts": cached.get("active_facts", []),
+                "token_estimate": len(json.dumps(cached)) // 4,
+            })
+
+    # Dynamic path: topic-specific search (original behavior)
     mode_configs = {
         "coding": {"query": "coding preferences tools IDE language style", "limit": 8, "max_chars": 2400},
         "chat": {"query": "personal life relationships preferences interests", "limit": 15, "max_chars": 4800},
@@ -329,8 +361,32 @@ async def memory_context(mode: str = "chat", topic: str = "") -> str:
     return json.dumps({
         "mode": mode,
         "topic": topic,
+        "source": "dynamic",
         "memories": memories,
         "token_estimate": total_chars // 4,
+    })
+
+
+@mcp.tool(annotations={"readOnlyHint": False})
+async def memory_refresh_briefing() -> str:
+    """Regenerate the session briefing immediately.
+
+    Use when you notice the briefing is stale or after significant
+    memory/KG changes that should be reflected in future session starts.
+    """
+    from briefing import BriefingGenerator
+    from watcher import IngestionEngine
+
+    engine = IngestionEngine(config)
+    generator = BriefingGenerator(config, engine)
+    briefing = await generator.generate()
+
+    return json.dumps({
+        "status": "refreshed",
+        "generated_at": briefing.get("generated_at", ""),
+        "sessions": len(briefing.get("recent_sessions", [])),
+        "memories": len(briefing.get("key_memories", [])),
+        "facts": len(briefing.get("active_facts", [])),
     })
 
 
@@ -402,6 +458,7 @@ async def memory_kg_add(
                      valid_from=valid_from, source=source)
     result = kg.add(inp.subject, inp.predicate, inp.object,
                     valid_from=inp.valid_from, source=inp.source)
+    _mark_briefing_stale()
     return json.dumps(result)
 
 
@@ -447,6 +504,7 @@ async def memory_kg_invalidate(
     inp = KGInvalidateInput(subject=subject, predicate=predicate,
                             object=object, ended=ended)
     result = kg.invalidate(inp.subject, inp.predicate, inp.object, ended=inp.ended)
+    _mark_briefing_stale()
     return json.dumps(result)
 
 

@@ -227,6 +227,18 @@ class IngestionEngine:
                 last_ingested TEXT
             )
         """)
+        self._state_db.execute("""
+            CREATE TABLE IF NOT EXISTS session_meta (
+                session_id TEXT PRIMARY KEY,
+                first_user_message TEXT,
+                turn_count INTEGER DEFAULT 0,
+                repository TEXT DEFAULT '',
+                branch TEXT DEFAULT '',
+                first_timestamp TEXT,
+                last_timestamp TEXT,
+                updated_at TEXT
+            )
+        """)
         self._state_db.commit()
         logger.info("Ingestion state DB initialized at %s", db_path)
 
@@ -255,6 +267,112 @@ class IngestionEngine:
             (session_id, file_path, line_count, now, now),
         )
         self._state_db.commit()
+
+    def _update_session_meta(self, session_id: str, parsed: dict) -> None:
+        """Update session metadata for briefing generation."""
+        turns = parsed.get("turns", [])
+        user_turns = [t for t in turns if t.get("role") == "user"]
+        first_user_msg = user_turns[0]["content"][:500] if user_turns else ""
+
+        all_turns_full = self._get_full_turn_count(session_id)
+
+        timestamps = [t.get("timestamp", "") for t in turns if t.get("timestamp")]
+        first_ts = min(timestamps) if timestamps else ""
+        last_ts = max(timestamps) if timestamps else ""
+
+        # Merge with existing meta (incremental ingestion may not have first message)
+        existing = self._state_db.execute(
+            "SELECT first_user_message, first_timestamp FROM session_meta WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+
+        if existing and existing[0]:
+            first_user_msg = existing[0]
+        if existing and existing[1] and (not first_ts or existing[1] < first_ts):
+            first_ts = existing[1]
+
+        now = datetime.now(timezone.utc).isoformat()
+        self._state_db.execute(
+            """
+            INSERT INTO session_meta (session_id, first_user_message, turn_count,
+                                      repository, branch, first_timestamp, last_timestamp, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                first_user_message = COALESCE(NULLIF(excluded.first_user_message, ''),
+                                              session_meta.first_user_message),
+                turn_count = MAX(excluded.turn_count, session_meta.turn_count),
+                repository = COALESCE(NULLIF(excluded.repository, ''), session_meta.repository),
+                branch = COALESCE(NULLIF(excluded.branch, ''), session_meta.branch),
+                first_timestamp = CASE
+                    WHEN session_meta.first_timestamp IS NULL OR session_meta.first_timestamp = ''
+                    THEN excluded.first_timestamp
+                    WHEN excluded.first_timestamp = '' THEN session_meta.first_timestamp
+                    ELSE MIN(excluded.first_timestamp, session_meta.first_timestamp)
+                END,
+                last_timestamp = MAX(excluded.last_timestamp, session_meta.last_timestamp),
+                updated_at = excluded.updated_at
+            """,
+            (session_id, first_user_msg, all_turns_full,
+             parsed.get("repository", ""), parsed.get("branch", ""),
+             first_ts, last_ts, now),
+        )
+        self._state_db.commit()
+
+    def _get_full_turn_count(self, session_id: str) -> int:
+        """Get the total turn count from ingestion state file path."""
+        row = self._state_db.execute(
+            "SELECT file_path FROM ingestion_state WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return 0
+        try:
+            events_path = Path(row[0])
+            if not events_path.exists():
+                return 0
+            count = 0
+            with open(events_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                        if event.get("type") in ("user.message", "assistant.message"):
+                            count += 1
+                    except json.JSONDecodeError:
+                        continue
+            return count
+        except Exception:
+            return 0
+
+    def get_recent_session_meta(self, days: int = 7, limit: int = 20) -> list[dict]:
+        """Get metadata for recent sessions, for briefing generation."""
+        cutoff = datetime.now(timezone.utc)
+        cutoff_str = (cutoff - __import__("datetime").timedelta(days=days)).isoformat()
+
+        rows = self._state_db.execute(
+            """SELECT session_id, first_user_message, turn_count,
+                      repository, branch, first_timestamp, last_timestamp
+               FROM session_meta
+               WHERE last_timestamp > ? OR updated_at > ?
+               ORDER BY COALESCE(last_timestamp, updated_at) DESC
+               LIMIT ?""",
+            (cutoff_str, cutoff_str, limit),
+        ).fetchall()
+
+        return [
+            {
+                "session_id": row[0],
+                "first_user_message": row[1],
+                "turn_count": row[2],
+                "repository": row[3],
+                "branch": row[4],
+                "first_timestamp": row[5],
+                "last_timestamp": row[6],
+            }
+            for row in rows
+        ]
 
     async def ingest_session(self, session_dir: Path) -> int:
         """Ingest new turns from a single session. Returns count of new turns ingested."""
@@ -307,6 +425,7 @@ class IngestionEngine:
             return 0
 
         self._update_state(session_id, str(events_path), total_lines)
+        self._update_session_meta(session_id, parsed)
         logger.info(
             "Ingested %d new turns from session %s", stored, session_id
         )
@@ -353,6 +472,36 @@ class IngestionEngine:
         }
         logger.info("Backfill complete: %s", stats)
         return stats
+
+    def backfill_session_meta(self) -> int:
+        """Populate session_meta for all sessions in ingestion_state that
+        don't already have metadata. Returns count of sessions updated."""
+        rows = self._state_db.execute(
+            """SELECT i.session_id, i.file_path
+               FROM ingestion_state i
+               LEFT JOIN session_meta m ON i.session_id = m.session_id
+               WHERE m.session_id IS NULL"""
+        ).fetchall()
+
+        if not rows:
+            logger.info("Session meta is up to date, nothing to backfill")
+            return 0
+
+        logger.info("Backfilling session_meta for %d sessions", len(rows))
+        count = 0
+        for session_id, file_path in rows:
+            try:
+                events_path = Path(file_path)
+                if not events_path.exists():
+                    continue
+                parsed = self.parser.parse_session(events_path)
+                self._update_session_meta(session_id, parsed)
+                count += 1
+            except Exception as exc:
+                logger.debug("Meta backfill failed for %s: %s", session_id, exc)
+
+        logger.info("Backfilled session_meta for %d sessions", count)
+        return count
 
 
 # ---------------------------------------------------------------------------
@@ -451,10 +600,48 @@ class SessionWatcher:
                 logger.info(
                     "Watcher ingested %d turns from %s", count, session_dir.name
                 )
+                self._schedule_briefing_refresh()
         except Exception as exc:
             logger.error(
                 "Watcher ingestion error for %s: %s", session_dir.name, exc
             )
+
+    def _schedule_briefing_refresh(self) -> None:
+        """Schedule a coalesced briefing refresh (debounced to prevent stampede)."""
+        with self._lock:
+            if hasattr(self, "_briefing_timer") and self._briefing_timer is not None:
+                self._briefing_timer.cancel()
+
+            self._briefing_timer = threading.Timer(
+                5.0,  # 5 second debounce after last ingestion
+                self._trigger_briefing_refresh,
+            )
+            self._briefing_timer.daemon = True
+            self._briefing_timer.start()
+
+    def _trigger_briefing_refresh(self) -> None:
+        """Fire the briefing regeneration."""
+        with self._lock:
+            self._briefing_timer = None
+
+        logger.info("Regenerating session briefing...")
+
+        if self._loop is not None and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self._safe_briefing_refresh(), self._loop
+            )
+        else:
+            asyncio.run(self._safe_briefing_refresh())
+
+    async def _safe_briefing_refresh(self) -> None:
+        """Generate briefing with error handling."""
+        try:
+            from briefing import BriefingGenerator
+            generator = BriefingGenerator(self.config, self.engine)
+            await generator.generate()
+            logger.info("Session briefing regenerated successfully")
+        except Exception as exc:
+            logger.error("Briefing generation failed: %s", exc)
 
     def stop(self) -> None:
         """Stop watching."""
@@ -467,6 +654,33 @@ class SessionWatcher:
             for timer in self._debounce_timers.values():
                 timer.cancel()
             self._debounce_timers.clear()
+            if hasattr(self, "_briefing_timer") and self._briefing_timer is not None:
+                self._briefing_timer.cancel()
+                self._briefing_timer = None
+            if hasattr(self, "_periodic_timer") and self._periodic_timer is not None:
+                self._periodic_timer.cancel()
+                self._periodic_timer = None
+
+    def start_periodic_briefing(self) -> None:
+        """Start periodic briefing regeneration on a timer."""
+        interval = self.config.briefing_regen_interval_minutes * 60
+
+        def _tick():
+            self._trigger_briefing_refresh()
+            with self._lock:
+                self._periodic_timer = threading.Timer(interval, _tick)
+                self._periodic_timer.daemon = True
+                self._periodic_timer.start()
+
+        with self._lock:
+            self._periodic_timer = threading.Timer(interval, _tick)
+            self._periodic_timer.daemon = True
+            self._periodic_timer.start()
+
+        logger.info(
+            "Periodic briefing refresh every %d minutes",
+            self.config.briefing_regen_interval_minutes,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -483,15 +697,30 @@ async def main() -> None:
     config = load_config()
     engine = IngestionEngine(config)
 
+    if "--generate-briefing" in sys.argv:
+        from briefing import BriefingGenerator
+        await ensure_tables(config)
+        generator = BriefingGenerator(config, engine)
+        await generator.generate()
+        print(f"Briefing generated at {config.briefing_path}")
+        if "--backfill" not in sys.argv and "--watch" not in sys.argv:
+            return
+
     if "--backfill" in sys.argv:
         await ensure_tables(config)
         stats = await engine.backfill_all()
         print(f"Backfill complete: {stats}")
+        # Regenerate briefing after backfill
+        from briefing import BriefingGenerator
+        generator = BriefingGenerator(config, engine)
+        await generator.generate()
+        print(f"Briefing regenerated after backfill")
 
     if "--watch" in sys.argv:
         await ensure_tables(config)
         watcher = SessionWatcher(config, engine)
         watcher.start()
+        watcher.start_periodic_briefing()
         print(f"Watching {config.copilot_session_dir} for changes... (Ctrl+C to stop)")
         try:
             while True:
@@ -500,10 +729,12 @@ async def main() -> None:
             print("\nStopping watcher...")
             watcher.stop()
 
-    if "--backfill" not in sys.argv and "--watch" not in sys.argv:
-        print("Usage: python watcher.py [--backfill] [--watch]")
-        print("  --backfill  Process all existing sessions")
-        print("  --watch     Watch for new/modified sessions")
+    if ("--backfill" not in sys.argv and "--watch" not in sys.argv
+            and "--generate-briefing" not in sys.argv):
+        print("Usage: python watcher.py [--backfill] [--watch] [--generate-briefing]")
+        print("  --backfill           Process all existing sessions")
+        print("  --watch              Watch for new/modified sessions")
+        print("  --generate-briefing  Generate session briefing (one-shot)")
         sys.exit(1)
 
 

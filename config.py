@@ -85,6 +85,21 @@ class Config:
     )
     ingestion_state_path: Path = field(default=None)
 
+    # Session briefing (pre-baked context for instant startup)
+    briefing_path: Path = field(default=None)
+    briefing_max_age_minutes: int = field(
+        default_factory=lambda: int(os.getenv("BRIEFING_MAX_AGE_MINUTES", "120"))
+    )
+    briefing_recent_days: int = field(
+        default_factory=lambda: int(os.getenv("BRIEFING_RECENT_DAYS", "7"))
+    )
+    briefing_max_sessions: int = field(
+        default_factory=lambda: int(os.getenv("BRIEFING_MAX_SESSIONS", "20"))
+    )
+    briefing_regen_interval_minutes: int = field(
+        default_factory=lambda: int(os.getenv("BRIEFING_REGEN_INTERVAL", "5"))
+    )
+
     def __post_init__(self):
         """Resolve derived paths after init."""
         if self.lancedb_path is None:
@@ -93,6 +108,8 @@ class Config:
             self.kg_database_path = self.data_dir / "knowledge_graph.db"
         if self.ingestion_state_path is None:
             self.ingestion_state_path = self.data_dir / "ingestion_state.db"
+        if self.briefing_path is None:
+            self.briefing_path = self.data_dir / "briefing.json"
 
 
 def load_config() -> Config:
